@@ -83,8 +83,10 @@ _LSS_DIAG_TASK="-"       # task id the trace lines are tagged with
 _LSS_DIAG_PENDING=""     # interactive: task ids still waiting for "did it work?"
 _LSS_DIAG_BEFORE=""      # result signature/list taken at task begin
 _LSS_DIAG_LAST_SESSION="" # session dir of the last stopped session (late verdicts)
+_LSS_DIAG_KEPT=""        # set by discard_run_dir: the diagnostics folder it kept
 _LSS_DIAG_NL=$'\n'
 _lss_dc=""
+_lss_rc=0
 _LSS_NI_OUTPUT_DIR=""
 _LSS_NI_NO_PDF=0
 _LSS_NI_BYE_SENT=0
@@ -14125,7 +14127,8 @@ expand_task_selection() {
 # hang, a cancel or a kill is still recorded; see the header of the Python
 # for the files it writes. This shell adds two things only it knows:
 #   tasks.jsonl  begin/end of each task with status and exit code
-#   trace.log    a DEBUG-trap trace of the task's own script lines, written
+#   trace.log    a DEBUG-trap trace of the task's own script lines
+#                ("seconds task exit-status-of-previous-command func:line command"),
 #                to fd 7 (never stderr: bash 3.2 has no BASH_XTRACEFD, and a
 #                `$(func 2>&1)` would capture xtrace lines into its value).
 # The trap never fails (`|| :`): a failing DEBUG trap ends the shell under
@@ -14133,7 +14136,7 @@ expand_task_selection() {
 # requests/ and feedback/ are sticky world-writable (1777) so the macOS app,
 # running as the logged-in user, can ask for a snapshot ("Looks stuck") and
 # store "did it work?" answers; the recorder reads only names from requests/.
-_LSS_DIAG_TRAP='{ _lss_dc="${BASH_COMMAND:0:400}"; printf "%s %s %s:%s %s\n" "$SECONDS" "$_LSS_DIAG_TASK" "${FUNCNAME[0]:-main}" "$LINENO" "${_lss_dc//$_LSS_DIAG_NL/ }" >&7; } 2>/dev/null || :'
+_LSS_DIAG_TRAP='{ _lss_rc=$?; _lss_dc="${BASH_COMMAND:0:400}"; printf "%s %s %s %s:%s %s\n" "$SECONDS" "$_LSS_DIAG_TASK" "$_lss_rc" "${FUNCNAME[0]:-main}" "$LINENO" "${_lss_dc//$_LSS_DIAG_NL/ }" >&7; } 2>/dev/null || :'
 
 diag_write_recorder() {
   cat > "$1" <<'LSSRECORDER'
@@ -14147,7 +14150,7 @@ diag_write_recorder() {
 # <run>/diagnostics/sessions/<id>/:
 #   context.json     versions, tool paths, interface, route (helper/sudo/tty)
 #   tasks.jsonl      task begin/end lines (written by the CLI)
-#   trace.log        the script's own trace (CLI DEBUG trap: seconds task func:line command)
+#   trace.log        the script's own trace (CLI DEBUG trap: seconds task last-exit func:line command)
 #   samples.jsonl    the CLI's process tree every 2 s
 #   commands.jsonl   every child that ran 2 s or longer: argv, start, end, CPU
 #   console.log      everything the CLI printed (mirrored live, survives a kill)
@@ -14713,13 +14716,30 @@ class Recorder:
                         except OSError:
                             pass
                 w('')
-            spinning = [p for p in procs if p['cpu'] >= 50 and p['pid'] != self.cli
-                        and not p['cmd'].startswith(('ps ', 'lsof '))][:2]
-            for p in spinning:
-                if self.is_mac:
-                    w('== %d uses %.0f%% CPU: 1 s stack sample ==' % (p['pid'], p['cpu']))
+            # Where the stuck command is: a 1 s stack sample of the busiest
+            # process and of the longest-running leaf (a hang is usually a
+            # process blocked at 0 % CPU in a read or a wait). Skipped on cancel:
+            # the helper's SIGKILL follows within 5 s.
+            if self.is_mac and reason != 'cancelled':
+                children = {p['ppid'] for p in procs}
+                candidates = [p for p in procs if p['pid'] != self.cli and p['pid'] not in self.helper_pids
+                              and not p['stat'].startswith('Z') and not p['cmd'].startswith(('ps ', 'lsof ', 'sleep ', '('))]
+                picks = []
+                busy = sorted([p for p in candidates if p['cpu'] >= 50], key=lambda p: -p['cpu'])
+                if busy:
+                    picks.append(busy[0])
+                leaves = sorted([p for p in candidates if p['pid'] not in children and 'bash' not in p['cmd'].split()[0]],
+                                key=lambda p: -p['etime'])
+                for p in leaves:
+                    if len(picks) >= 2:
+                        break
+                    if p not in picks:
+                        picks.append(p)
+                for p in picks:
+                    w('== Stack sample (1 s) of %d, %.0f%% CPU, running %s: %s ==' % (
+                        p['pid'], p['cpu'], hms(p['etime']), p['cmd'][:120]))
                     out = run(['sample', str(p['pid']), '1'], timeout=15).splitlines()
-                    lines.extend('  ' + x for x in out[:120])
+                    lines.extend('  ' + x for x in out[:140])
                     w('')
             seen_files = set()
             for path in files_to_tail:
@@ -14738,7 +14758,7 @@ class Recorder:
                 else:
                     lines.extend('  ' + x for x in raw.splitlines()[-25:])
                 w('')
-            w('== Script trace, last 80 lines (seconds task function:line command) ==')
+            w('== Script trace, last 80 lines (seconds task last-exit function:line command) ==')
             lines.extend(tail_lines(self.path('trace.log'), 80))
             w('')
             w('== Console, last 50 lines ==')
@@ -14865,6 +14885,9 @@ class Recorder:
                     with open(full) as f:
                         rec = json.load(f)
                     if isinstance(rec, dict):
+                        session = rec.get('session')
+                        if session and session != os.path.basename(self.sdir):
+                            continue   # an answer about an earlier/later session of this run
                         rec['_origin'] = origin
                         out.append(rec)
                 except (OSError, ValueError):
@@ -15008,6 +15031,9 @@ class Recorder:
                                                ' — "%s"' % v.get('note') if v.get('note') else '',
                                                v.get('_origin'), v.get('at', '')))
             w('')
+        w('Answers given after this summary was written are not in it: see `../../feedback/` (app) and')
+        w('`verdicts.jsonl` in this folder (terminal).')
+        w('')
         w('## Files in this session')
         w('')
         w('context.json, tasks.jsonl, trace.log(.gz), samples.jsonl(.gz), commands.jsonl, console.log, net/, snapshots/, recorder.log')
@@ -15069,7 +15095,8 @@ sessions/<date-time-pid>/   one folder per program session that ran tasks here
                             and the "did it work?" answers
   context.json              versions, tool paths, interface, how it was run
   tasks.jsonl               task begin/end with result status and exit code
-  trace.log(.gz)            the script's own trace: seconds task function:line command
+  trace.log(.gz)            the script's own trace: seconds, task, exit status of the
+                            previous command, function:line, command
   samples.jsonl(.gz)        the process tree every 2 seconds
   commands.jsonl            every command that ran 2 seconds or longer
   console.log               everything the program printed
@@ -15147,6 +15174,30 @@ diag_session_stop() {
   _LSS_DIAG_RUN_DIR=""
   _LSS_DIAG_PID=""
   _LSS_DIAG_TASK="-"
+}
+
+# Throw away a run directory that produced nothing worth keeping, except its
+# recording: a run whose tasks all failed or hung is exactly the one whose
+# diagnostics are needed. Ends the recording session first (summary.md).
+# Sets _LSS_DIAG_KEPT to the kept path, or empty when the whole directory
+# went. Not for $(...): the session state it clears must reach this shell.
+discard_run_dir() {
+  local dir="$1" entry
+  _LSS_DIAG_KEPT=""
+  [[ -n "$dir" && -d "$dir" ]] || return 0
+  if [[ "$_LSS_DIAG_RUN_DIR" == "$dir" ]]; then
+    diag_session_stop
+  fi
+  if [[ -d "$dir/diagnostics/sessions" ]]; then
+    for entry in "$dir"/* "$dir"/.[!.]*; do
+      [[ -e "$entry" ]] || continue
+      [[ "$(basename "$entry")" == "diagnostics" ]] && continue
+      rm -rf "$entry" 2>/dev/null || true
+    done
+    _LSS_DIAG_KEPT="$dir/diagnostics"
+  else
+    rm -rf "$dir" 2>/dev/null || true
+  fi
 }
 
 diag_task_begin() {
@@ -15559,8 +15610,10 @@ PYEOF
         done
         ;;
       4)
-        # Delete all run data — nothing is kept
+        # Delete all run data — nothing is kept (the recording included:
+        # the user asked for it explicitly).
         if [[ -n "$RUN_OUTPUT_DIR" && -d "$RUN_OUTPUT_DIR" ]]; then
+          [[ "$_LSS_DIAG_RUN_DIR" == "$RUN_OUTPUT_DIR" ]] && diag_session_stop
           rm -rf "$RUN_OUTPUT_DIR" 2>/dev/null || true
           RUN_OUTPUT_DIR=""
         fi
@@ -15930,6 +15983,10 @@ ni_delete_args_only() {
 ni_dir_looks_like_run() {
   local dir="$1" id title file stem
   if [[ -f "$dir/manifest.json" ]]; then
+    return 0
+  fi
+  # A run kept only for its recording (every task failed or hung).
+  if [[ -d "$dir/diagnostics/sessions" ]]; then
     return 0
   fi
   if [[ -n "$(find "$dir" -maxdepth 1 -type f -name 'lss-network-tools-report-*.txt' -print -quit 2>/dev/null)" ]]; then
@@ -16475,8 +16532,12 @@ run_noninteractive() {
     emit_progress warning "$(json_str_field code no_report)" \
       "$(json_str_field message "No task wrote a result; no report was built")"
     if [[ "$created" == "true" ]]; then
-      rm -rf "$RUN_OUTPUT_DIR" 2>/dev/null || true
-      printf "  Run directory removed: %s\n" "$RUN_OUTPUT_DIR"
+      discard_run_dir "$RUN_OUTPUT_DIR"
+      if [[ -n "$_LSS_DIAG_KEPT" ]]; then
+        printf "  Run results removed; the recording was kept: %s\n" "$_LSS_DIAG_KEPT"
+      else
+        printf "  Run directory removed: %s\n" "$RUN_OUTPUT_DIR"
+      fi
     fi
   else
     finalize_run || true
@@ -16767,12 +16828,14 @@ while true; do
       # Clear so the EXIT trap does not build the report a second time.
       RUN_OUTPUT_DIR=""
     else
-      rm -rf "$RUN_OUTPUT_DIR" 2>/dev/null || true
+      discard_run_dir "$RUN_OUTPUT_DIR"
+      [[ -n "$_LSS_DIAG_KEPT" ]] && printf "  Results discarded; the task recording was kept in %s\n" "$_LSS_DIAG_KEPT"
       RUN_OUTPUT_DIR=""
     fi
   else
     if [[ -n "$RUN_OUTPUT_DIR" ]]; then
-      rm -rf "$RUN_OUTPUT_DIR" 2>/dev/null || true
+      discard_run_dir "$RUN_OUTPUT_DIR"
+      [[ -n "$_LSS_DIAG_KEPT" ]] && printf "  No task wrote a result; the task recording was kept in %s\n" "$_LSS_DIAG_KEPT"
     fi
     RUN_OUTPUT_DIR=""
   fi

@@ -132,7 +132,7 @@ final class RunDiagnostics {
     private func write(verdict: Verdict, note: String, item: Pending) throws {
         let directory = try feedbackDirectory()
         let now = Date()
-        let record: [String: Any] = [
+        var record: [String: Any] = [
             "task": item.task.rawValue,
             "title": item.task.title,
             "verdict": verdict.rawValue,
@@ -142,6 +142,14 @@ final class RunDiagnostics {
             "source": "macos-app",
             "app_version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "",
         ]
+        // The recording session this answer belongs to (the newest one: the
+        // run that just ran), so a continued run's summary does not pick up
+        // answers about an earlier session's tasks.
+        if let sessions = diagnosticsDirectory?.appending(path: "sessions", directoryHint: .isDirectory),
+           let names = try? FileManager.default.contentsOfDirectory(atPath: sessions.path(percentEncoded: false)),
+           let latest = names.filter({ !$0.hasPrefix(".") }).sorted().last {
+            record["session"] = latest
+        }
         let data = try JSONSerialization.data(withJSONObject: record, options: [.prettyPrinted, .sortedKeys])
         let name = String(format: "task-%02d-%d.json", item.task.rawValue, Int(now.timeIntervalSince1970))
         try data.write(to: directory.appending(path: name), options: .atomic)
