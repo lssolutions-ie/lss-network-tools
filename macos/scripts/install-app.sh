@@ -218,7 +218,10 @@ if [[ "$HELPER_UNCHANGED" -eq 1 ]] && helper_answers_from_installed; then
 elif [[ "$HELPER_UNCHANGED" -eq 1 ]]; then
   log "the kept registration does not answer — registering the helper again"
   "$INSTALLED_APP/Contents/MacOS/$LSS_EXECUTABLE" --unregister-helper 2>&1 | grep -v NSFontManager | sed 's/^/install:   /' || true
-  sleep 3
+  # Background Task Management drops the old record asynchronously: 3 s was too
+  # short on macOS 27 (launchd kept the previous helper hash → OS_REASON_CODESIGNING),
+  # 15 s worked (2026-12-12).
+  sleep 15
   if register_helper_from_installed; then
     log "helper registered and answering"; HELPER_READY=1
   else
@@ -233,7 +236,10 @@ elif [[ "$REGISTER_OUTPUT" == *"requiresApproval"* ]]; then
 else
   log "the helper did not answer after registering — unregistering and registering once more"
   "$INSTALLED_APP/Contents/MacOS/$LSS_EXECUTABLE" --unregister-helper 2>&1 | grep -v NSFontManager | sed 's/^/install:   /' || true
-  sleep 3
+  # Background Task Management drops the old record asynchronously: 3 s was too
+  # short on macOS 27 (launchd kept the previous helper hash → OS_REASON_CODESIGNING),
+  # 15 s worked (2026-12-12).
+  sleep 15
   if register_helper_from_installed; then
     log "helper registered and answering"; HELPER_READY=1
   else
