@@ -37,6 +37,7 @@ struct RunProgressView: View {
                         .padding(.horizontal, 16)
                         .padding(.bottom, 10)
                 }
+                diagnosticsSection(coordinator.diagnostics)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
@@ -225,6 +226,26 @@ struct RunProgressView: View {
         .padding(.vertical, 6)
     }
 
+    // MARK: Diagnostics
+
+    /// The "did it work?" question for finished tasks, and a note when a
+    /// "Looks Stuck" snapshot could not be taken. Takes no space otherwise.
+    @ViewBuilder
+    private func diagnosticsSection(_ diagnostics: RunDiagnostics) -> some View {
+        let snapshotProblem: Bool = {
+            if case .unavailable = diagnostics.snapshot { return true }
+            return false
+        }()
+        if !diagnostics.pending.isEmpty || diagnostics.saveProblem != nil || snapshotProblem {
+            VStack(alignment: .leading, spacing: 6) {
+                SnapshotNote(diagnostics: diagnostics)
+                VerdictCard(diagnostics: diagnostics)
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 10)
+        }
+    }
+
     // MARK: Header
 
     private func header(_ coordinator: RunCoordinator) -> some View {
@@ -255,6 +276,9 @@ struct RunProgressView: View {
             Spacer()
             HStack(spacing: 8) {
                 if coordinator.isActive {
+                    if coordinator.request != nil {
+                        LooksStuckButton(diagnostics: coordinator.diagnostics, task: coordinator.runningTask?.task)
+                    }
                     Button(role: .destructive) {
                         coordinator.cancel()
                     } label: {
@@ -268,6 +292,9 @@ struct RunProgressView: View {
                         } label: {
                             Label("Show in Previous Runs", systemImage: "clock.arrow.circlepath")
                         }
+                    }
+                    if coordinator.request != nil, let directory = coordinator.runDirectory, Self.directoryExists(directory) {
+                        ExportDiagnosticsButton(runDirectory: directory)
                     }
                     Button("Done") { coordinator.dismiss() }
                         .help("Clear the finished run from this screen")
@@ -599,8 +626,9 @@ struct TaskProgressRow: View {
             HStack(spacing: 6) {
                 ProgressView().controlSize(.mini)
                 Text(progress.stage ?? "Running…")
+                    .foregroundStyle(.blue)
+                RunningTaskElapsed(progress: progress)
             }
-            .foregroundStyle(.blue)
         case .done(let status):
             if status == "completed_with_warnings" {
                 Label("Warnings", systemImage: "exclamationmark.triangle.fill")

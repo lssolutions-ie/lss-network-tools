@@ -53,3 +53,34 @@ extension TaskID {
         }
     }
 }
+
+extension TaskID {
+    /// Upper end of a healthy run of this task, in seconds. Mirrors `BUDGETS` in
+    /// the engine's run recorder (lss-network-tools.sh): past it the recorder
+    /// takes an "over budget" snapshot and the progress row says the task is
+    /// taking longer than usual.
+    var expectedDuration: Double {
+        switch self {
+        case .interfaceInfo: 30
+        case .speedTest: 150
+        case .gatewayDetails: 360
+        case .dhcpScan: 150
+        case .dhcpResponseTime: 180
+        case .dnsScan: 420
+        case .ldapScan: 360
+        case .smbNfsScan: 420
+        case .printServerScan: 360
+        case .gatewayStress: 600
+        case .vlanTrunk: 150
+        case .duplicateIP: 180
+        case .customPortScan: 360
+        case .customStress: 600
+        case .customIdentity: 420
+        case .customDNS: 90
+        case .wirelessSurvey: 180
+        case .unifiDiscovery: 600
+        case .unifiAdoption: 300
+        case .findByMAC: 300
+        }
+    }
+}

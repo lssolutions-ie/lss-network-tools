@@ -37,6 +37,8 @@ struct TaskProgress: Identifiable, Equatable {
     var stage: String?
     /// New JSON files reported by `task_done`.
     var jsonFiles: [String] = []
+    /// When `task_start` arrived; drives the elapsed time on the running row.
+    var startedAt: Date?
 
     var id: TaskID { task }
 }
@@ -102,6 +104,9 @@ final class RunCoordinator {
     /// `report_built`, `pdf_built`, the end of the run). `RunResultsView` reloads the
     /// finished run's detail when it changes.
     private(set) var browserRefreshCount = 0
+    /// "Did it work?" answers, "Looks Stuck" snapshots and the recorder's files
+    /// for this run (`RunDiagnostics`).
+    let diagnostics = RunDiagnostics()
 
     /// Set by `AppModel` after both exist. Supplies the terminal, the CLI
     /// location and the run browser to refresh.
@@ -304,7 +309,10 @@ final class RunCoordinator {
         environment["LSS_PROGRESS_TOKEN"] = progressToken
         if let sshPassword { environment["LSS_SSH_PASSWORD"] = sshPassword }
 
-        if case .existingRun(let directory) = request.context { runDirectory = directory }
+        if case .existingRun(let directory) = request.context {
+            runDirectory = directory
+            diagnostics.setRunDirectory(directory)
+        }
         tasks = request.selection.taskIDs.map { TaskProgress(task: $0) }
         // Task 17 without a CoreWLAN scan opens the engine's LSS-WiFiScan.app, which
         // needs the logged-in user's session (SUDO_USER); a launchd daemon has none
@@ -617,6 +625,11 @@ final class RunCoordinator {
         route = .none
         usesHelper = false
         self.mode = mode
+        switch mode {
+        case .run: diagnostics.reset(recordsAnswers: true, writesFiles: true)
+        case .simulation: diagnostics.reset(recordsAnswers: true, writesFiles: false)
+        case .report, .delete: diagnostics.reset(recordsAnswers: false, writesFiles: false)
+        }
         parser = ProgressLineParser()
         displayFilter.reset()
         sawHello = false
@@ -680,12 +693,13 @@ final class RunCoordinator {
 
         case .runDirectory(let path, _):
             runDirectory = URL(filePath: path, directoryHint: .isDirectory)
+            if let runDirectory { diagnostics.setRunDirectory(runDirectory) }
             refreshBrowser()
 
         case .taskStart(let id, _, _, _):
             guard let task = TaskID(rawValue: id) else { return }
             ensureTask(task)
-            update(task) { $0.state = .running; $0.stage = nil }
+            update(task) { $0.state = .running; $0.stage = nil; $0.startedAt = .now }
             currentTask = task
 
         case .taskStage(let id, let stage, let label):
@@ -706,6 +720,7 @@ final class RunCoordinator {
                 }
             }
             if currentTask == task { currentTask = nil }
+            diagnostics.taskFinished(task, outcome: status ?? "unknown")
             refreshBrowser()
 
         case .reportBuilt(let txt):
@@ -766,7 +781,10 @@ final class RunCoordinator {
         exitCode = code
         finishedAt = .now
         for index in tasks.indices where tasks[index].state == .running {
-            tasks[index].state = .failed(status: cancelRequested ? "cancelled" : "interrupted")
+            let outcome = cancelRequested ? "cancelled" : "interrupted"
+            tasks[index].state = .failed(status: outcome)
+            // A task that had to be cancelled is exactly the case the answer is for.
+            diagnostics.taskFinished(tasks[index].task, outcome: outcome)
         }
         currentTask = nil
         if cancelRequested {

@@ -14,6 +14,7 @@ A modular network auditing framework — single Bash script (`lss-network-tools.
 - **BSD `mktemp` does not randomise `XXXXXX` when a suffix follows it.** `mktemp /tmp/x-XXXXXX.py` returns the literal path. Never use a suffix; if a tool needs an extension (swiftc, iconutil) create a `mktemp -d` directory and put a fixed-name file inside.
 - `set -e` and the ERR trap are **inert inside every task function** because the dispatchers call `run_task_by_id` inside `if !`. Task code must check return codes explicitly; do not rely on errexit to stop a failed `mktemp`/`cat >`.
 - `if ! wait "$pid"; then rc=$?` always captures 0 (the `!` is applied first). Use `wait "$pid" && rc=0 || rc=$?`.
+- **Inside a task the run recorder's DEBUG trap is active** (see Run Diagnostics): fd 7 is reserved for its trace (never open or close fd 7 in task code), `PIPESTATUS` is clobbered by the trap (never read it), and a background loop that runs for the whole task (spinner-like) should start with `trap - DEBUG` or it floods the trace.
 - GNU vs BSD: `tr -d` ranges (put `-` last), `stat -c` before `stat -f`, `ls -d`, `ifconfig` is optional on Linux (use `ip`), macOS `arp` omits leading zeros in MACs (use `normalize_mac`), macOS `route -n get default` ignores the interface (use `-ifscope`).
 
 ---
@@ -70,6 +71,9 @@ _START_FRESH_RUN     # set with _GOTO_MAIN_MENU by "Start a fresh run" in the ne
 _LSS_STATUS_MSG      # one-shot status shown in startup_menu after update check or relaunch
 _LSS_UPDATE_BANNER   # set when a newer version is available; shown in startup_menu header
 PROGRAM_DEFAULTS_FILE  # $DATA_ROOT/program-defaults.json — set by configure_runtime_paths()
+_LSS_DIAG_ROOT / _LSS_DIAG_DIR / _LSS_DIAG_RUN_DIR   # run recorder: <run>/diagnostics, the active session dir, its run dir
+_LSS_DIAG_TASK       # task id the trace lines are tagged with ("-" between tasks)
+_LSS_DIAG_PENDING    # interactive: task ids still waiting for "did it work?"
 ```
 
 Mode flags (0/1): `DEBUG_MODE`, `UPDATE_MODE`, `VERSION_MODE`, `BUILD_WIFI_HELPER_MODE`, `WRITE_COMPLETIONS_MODE`, `INSTALL_DEPS_MODE`, `UNINSTALL_MODE`, `RUN_TASK_MODE`, `BUILD_REPORT_MODE`, `DELETE_RUN_MODE`
@@ -293,6 +297,17 @@ wait "$pid" && rc=0 || rc=$?   # NOT `if ! wait; then rc=$?` (always 0)
 **`handle_err_exit()`** — uses `interface_has_valid_ip` (OS-aware: `ip` on Linux, `ifconfig` on macOS) to check if the interface lost its address; if so sets NETWORK_INTERRUPTED and prints recovery message (suggests "Continue This Run").
 
 ---
+
+## Run Diagnostics (recorder, v1.2.253)
+
+Every task on every route (GUI helper, GUI sudo pane, interactive menu) goes through `run_task_by_id`, which records it into `<run>/diagnostics/sessions/<YYYYmmdd-HHMMSS-pid>/` (the original dispatch is now `_run_task_dispatch`). `LSS_DIAGNOSTICS=0` turns recording off. The point: a hang or a wrong result can be explained afterwards from the files alone.
+
+- `diag_session_ensure` starts a session the first time a task runs for `RUN_OUTPUT_DIR`: creates the folders (`requests/` and `feedback/` are **1777** so the macOS app, running as the user, can write there), opens **fd 7** on `trace.log`, writes the embedded Python recorder (`diag_write_recorder`, heredoc `LSSRECORDER`) to a mktemp file and starts it **double-forked** (`$( (python3 … &; echo $!) )`) with fds 7/8/9 closed, so it is never a child a `wait` could block on and never holds the app's output pipe. The recorder `setsid()`s, closes every inherited fd, ignores INT/HUP and deletes its own script.
+- `run_task_by_id` → `diag_task_begin` (tasks.jsonl `begin`, result signature like `run_noninteractive`), `set -T` + `trap "$_LSS_DIAG_TRAP" DEBUG` around `_run_task_dispatch`, then `diag_task_end` (status from the new result file, `end` line). The trap writes `SECONDS task last-exit-status func:line command` to fd 7 and is `… 2>/dev/null || :` — **a failing DEBUG trap ends the shell under set -e in bash 3.2**. Not `set -x`: bash 3.2 has no `BASH_XTRACEFD`, and xtrace on stderr would leak into `$(func 2>&1)` captures.
+- The recorder (Python, stdlib only, 3.9-compatible) samples the CLI's process tree every 2 s (descendants + re-parented orphans of its process group), mirrors the session console log, keeps `commands.jsonl` (every child that ran ≥ 2 s), writes network state at each task's begin/end, and takes **snapshots** (process tree, `lsof` per child, 1 s `sample` of a spinning process on macOS, tails of files being written, trace and console tails, interface/route/DNS + gateway ping) when a task passes its budget (1×, 2×, 4×…; `BUDGETS` in the Python, mirrored by `TaskID.expectedDuration` in the GUI), after 120 s without output, on a `requests/stuck-*` file (the app's "Looks Stuck") or `requests/cancel-*` (written by `diag_note_interrupt` from `on_interrupt`, waited for up to 3 s), and when the CLI dies mid-task. On STOP (`diag_session_stop`, from the EXIT trap and an interactive mid-session save) or CLI death it writes `summary.md` (per-task table, longest commands, what was running if the task never finished, its last trace lines, snapshots, verdicts), gzips trace/samples over 2 MB and writes `recorder.done`.
+- "Did it work as intended?": interactive runs queue each finished task in `_LSS_DIAG_PENDING`; `task_footer_pause` asks in place of "Press Enter" after a single task, `diag_ask_pending_verdicts` after audits / multi-task batches (and at the top of the main menu as a safety net); answers go to the session's `verdicts.jsonl`. The macOS app asks on its own (non-blocking card) and writes `diagnostics/feedback/task-NN-<epoch>.json`.
+- A run whose tasks wrote nothing is discarded with `discard_run_dir` (no-output non-interactive runs, "Save report? N", nothing written): everything goes except `diagnostics/`, which is exactly the recording that explains the failure. Only the explicit "Delete all run data" removes the recording too. `ni_dir_looks_like_run` accepts a recording-only directory so the app can still delete it.
+- `on_interrupt` ignores SIGPIPE and moves stdout/stderr off the console `tee` (to fd 9 in non-interactive mode, /dev/null otherwise) before exiting: a group signal (the app's Cancel, a terminal Ctrl-C) kills the tee too, and the shell used to die of SIGPIPE before the EXIT trap saved the manifest and sent `bye` (with SIGPIPE ignored alone, bash prepends the failed buffered text to the next write and corrupts the `bye` line).
 
 ## UI / Display Conventions
 
