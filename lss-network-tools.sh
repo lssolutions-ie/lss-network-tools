@@ -4,7 +4,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_NAME="lss-network-tools"
-APP_VERSION="v1.2.252"
+APP_VERSION="v1.2.253"
 APP_GITHUB_REPO="lssolutions-ie/lss-network-tools"
 APP_ROOT="$SCRIPT_DIR"
 DATA_ROOT="$SCRIPT_DIR"
@@ -73,6 +73,18 @@ _LSS_NI_SSH_USER=""
 _LSS_NI_SSH_PASSWORD=""
 _LSS_NI_PROGRESS_TOKEN=""
 _LSS_NI_PREPARED_BY=""
+# Run diagnostics (the recorder, see diag_session_ensure). On by default;
+# LSS_DIAGNOSTICS=0 in the environment turns it off.
+_LSS_DIAG_ROOT=""        # <run>/diagnostics
+_LSS_DIAG_DIR=""         # <run>/diagnostics/sessions/<id> of the active session
+_LSS_DIAG_RUN_DIR=""     # run directory the active session belongs to
+_LSS_DIAG_PID=""         # recorder pid (detached; informational)
+_LSS_DIAG_TASK="-"       # task id the trace lines are tagged with
+_LSS_DIAG_PENDING=""     # interactive: task ids still waiting for "did it work?"
+_LSS_DIAG_BEFORE=""      # result signature/list taken at task begin
+_LSS_DIAG_LAST_SESSION="" # session dir of the last stopped session (late verdicts)
+_LSS_DIAG_NL=$'\n'
+_lss_dc=""
 _LSS_NI_OUTPUT_DIR=""
 _LSS_NI_NO_PDF=0
 _LSS_NI_BYE_SENT=0
@@ -4441,6 +4453,13 @@ finalize_run() {
     # than delete, otherwise later runs in this session get no debug log.
     : > "$SESSION_DEBUG_LOG" 2>/dev/null || true
   fi
+
+  # An interactive mid-session save ends this run: its recording session
+  # ends with it (the next run gets its own). Non-interactive runs keep
+  # recording through the report/PDF and stop in the EXIT trap.
+  if [[ "$_LSS_EXITING" -ne 1 && "${_LSS_NONINTERACTIVE:-}" != "1" ]]; then
+    diag_session_stop
+  fi
 }
 
 on_exit_trap() {
@@ -4448,7 +4467,9 @@ on_exit_trap() {
   # carries it whenever a code path exited without emitting one itself.
   _lss_exit_rc=$?
   _LSS_EXITING=1
+  trap - DEBUG
   finalize_run
+  diag_session_stop
   if [[ "${_LSS_NONINTERACTIVE:-}" == "1" ]]; then
     emit_bye "$_lss_exit_rc"
   fi
@@ -4458,7 +4479,20 @@ on_exit_trap() {
 # background tcpdump/nmap/spinner processes outlive the script.
 on_interrupt() {
   trap - INT TERM
-  echo
+  # A group signal (the app's Cancel, a terminal Ctrl-C) also ends the
+  # console tee. Writing into its dead pipe used to kill this shell with
+  # SIGPIPE before the EXIT trap could save the manifest and send `bye`; with
+  # SIGPIPE ignored, bash would instead keep the failed text buffered and
+  # prepend it to the next write (corrupting the `bye` line). So stop writing
+  # to the tee: straight to the app's pipe (fd 9) in non-interactive mode,
+  # nowhere otherwise.
+  trap '' PIPE
+  if [[ "${_LSS_NONINTERACTIVE:-}" == "1" ]]; then
+    exec 1>&9 2>&9
+  else
+    exec 1>/dev/null 2>&1
+  fi
+  diag_note_interrupt
   exit 130
 }
 
@@ -7591,6 +7625,8 @@ start_spinner_line() {
   fi
 
   (
+    # Not recorded: a 5 Hz spinner would flood the diagnostics trace.
+    trap - DEBUG
     while true; do
       printf "\r%s%s %s" "$_indent" "$label" "${spin_frames[$i]}" >&2
       i=$(( (i + 1) % ${#spin_frames[@]} ))
@@ -14080,10 +14116,1165 @@ expand_task_selection() {
   echo "${result# }"
 }
 
+# ── Run diagnostics ─────────────────────────────────────────────────────────
+# Every task, on every route (GUI helper, GUI sudo pane, interactive menu),
+# goes through run_task_by_id, which records it into
+#   <run>/diagnostics/sessions/<YYYYmmdd-HHMMSS-pid>/
+# A Python recorder (diag_write_recorder) is started detached the first time a
+# task runs for a run directory. It watches this process from outside, so a
+# hang, a cancel or a kill is still recorded; see the header of the Python
+# for the files it writes. This shell adds two things only it knows:
+#   tasks.jsonl  begin/end of each task with status and exit code
+#   trace.log    a DEBUG-trap trace of the task's own script lines, written
+#                to fd 7 (never stderr: bash 3.2 has no BASH_XTRACEFD, and a
+#                `$(func 2>&1)` would capture xtrace lines into its value).
+# The trap never fails (`|| :`): a failing DEBUG trap ends the shell under
+# set -e in bash 3.2. It changes PIPESTATUS, which this script never reads.
+# requests/ and feedback/ are sticky world-writable (1777) so the macOS app,
+# running as the logged-in user, can ask for a snapshot ("Looks stuck") and
+# store "did it work?" answers; the recorder reads only names from requests/.
+_LSS_DIAG_TRAP='{ _lss_dc="${BASH_COMMAND:0:400}"; printf "%s %s %s:%s %s\n" "$SECONDS" "$_LSS_DIAG_TASK" "${FUNCNAME[0]:-main}" "$LINENO" "${_lss_dc//$_LSS_DIAG_NL/ }" >&7; } 2>/dev/null || :'
+
+diag_write_recorder() {
+  cat > "$1" <<'LSSRECORDER'
+#!/usr/bin/env python3
+# lss-network-tools run recorder.
+#
+# Started by the CLI (detached: own session, no inherited descriptors) the first
+# time a task runs for a run directory. It watches the CLI from outside, so it
+# keeps recording when a task hangs, when the run is cancelled and when the CLI
+# is killed, and it writes everything needed to explain a task afterwards into
+# <run>/diagnostics/sessions/<id>/:
+#   context.json     versions, tool paths, interface, route (helper/sudo/tty)
+#   tasks.jsonl      task begin/end lines (written by the CLI)
+#   trace.log        the script's own trace (CLI DEBUG trap: seconds task func:line command)
+#   samples.jsonl    the CLI's process tree every 2 s
+#   commands.jsonl   every child that ran 2 s or longer: argv, start, end, CPU
+#   console.log      everything the CLI printed (mirrored live, survives a kill)
+#   net/             interface, route and DNS at each task's begin and end
+#   snapshots/       deep captures while a task is over budget, silent, cancelled,
+#                    or when the user pressed "Looks stuck"
+#   summary.md       per-task digest written when the session ends
+# It never executes anything taken from a file a user can write: requests/ is
+# read for file names only, feedback/ is parsed as JSON for the summary.
+import argparse
+import gzip
+import json
+import os
+import platform
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import threading
+import time
+
+TICK = 0.5
+SAMPLE_EVERY = 2.0
+IDLE_SNAPSHOT_AFTER = 120
+MAX_AUTO_SNAPSHOTS_PER_TASK = 8
+MAX_SNAPSHOTS = 60
+TRACE_ROTATE_BYTES = 300 * 1024 * 1024
+COMPRESS_OVER_BYTES = 2 * 1024 * 1024
+MAX_LIFETIME = 24 * 3600
+# Seconds a task normally needs at most (upper end of a healthy run). Used to
+# decide when a task is "over budget"; mirrored in the GUI (TaskID.expectedDuration).
+BUDGETS = {1: 30, 2: 150, 3: 360, 4: 150, 5: 180, 6: 420, 7: 360, 8: 420, 9: 360,
+           10: 600, 11: 150, 12: 180, 13: 360, 14: 600, 15: 420, 16: 90,
+           17: 180, 18: 600, 19: 300, 20: 300}
+REQUEST_RE = re.compile(r'^(stuck|cancel)-[0-9]{1,12}(-[0-9]{1,3})?$')
+SECRET_RE = re.compile(r'(?i)((?:pass(?:word)?|token|secret)[=:]\s*)\S+')
+
+
+def now():
+    return time.time()
+
+
+def iso(t):
+    if not t:
+        return '-'
+    return time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(t))
+
+
+def hms(seconds):
+    if seconds is None:
+        return '-'
+    seconds = int(round(seconds))
+    if seconds >= 3600:
+        return '%dh %02dm %02ds' % (seconds // 3600, seconds % 3600 // 60, seconds % 60)
+    if seconds >= 60:
+        return '%dm %02ds' % (seconds // 60, seconds % 60)
+    return '%ds' % seconds
+
+
+def redact(text):
+    return SECRET_RE.sub(r'\1[redacted]', text)
+
+
+def run(cmd, timeout=10):
+    """Output of a command (stdout+stderr), never raises."""
+    try:
+        p = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=timeout)
+        return p.stdout.decode('utf-8', 'replace')
+    except subprocess.TimeoutExpired:
+        return '[timed out after %ss: %s]\n' % (timeout, ' '.join(cmd))
+    except Exception as exc:  # missing tool, permission…
+        return '[%s: %s]\n' % (' '.join(cmd), exc)
+
+
+def tail_bytes(path, limit):
+    try:
+        with open(path, 'rb') as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - limit))
+            return f.read().decode('utf-8', 'replace')
+    except OSError:
+        return ''
+
+
+def tail_lines(path, count, limit=256 * 1024):
+    text = tail_bytes(path, limit)
+    lines = text.splitlines()
+    return lines[-count:]
+
+
+def parse_etime(text):
+    # [[dd-]hh:]mm:ss
+    days = 0
+    if '-' in text:
+        d, text = text.split('-', 1)
+        days = int(d)
+    parts = [int(p) for p in text.split(':')]
+    while len(parts) < 3:
+        parts.insert(0, 0)
+    return days * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2]
+
+
+class Recorder:
+    def __init__(self, a):
+        self.a = a
+        self.cli = a.cli_pid
+        self.sdir = a.session_dir
+        self.ddir = a.diag_dir
+        self.is_mac = a.os == 'macos' or sys.platform == 'darwin'
+        self.started = now()
+        self.stop_reason = None
+        self.tasks = {}          # key "n:id" -> dict
+        self.order = []
+        self.current = None      # key of the open task
+        self.tasks_off = 0
+        self.console_off = 0     # read offset in the CLI's console file
+        self.console_size = 0    # bytes mirrored into console.log
+        self.last_growth = now()
+        self.idle_snapped = False
+        self.snap_count = 0
+        self.seen = {}           # pid -> process record
+        self.cli_pgid = None
+        self.last_sample = 0.0
+        self.last_procs = []
+        self.task_procs = []     # last sample taken while a task was open and the CLI alive
+        self.task_procs_t = 0.0
+        self.helper_pids = set()
+        self.shutting_down = False  # a cancel arrived: later samples show the shutdown, not the task
+        self.trace_parts = 0
+        self.loose_snapshots = []
+        self.last_trace_check = 0.0
+        self.samples = open(self.path('samples.jsonl'), 'a')
+        self.commands = open(self.path('commands.jsonl'), 'a')
+        self.console = open(self.path('console.log'), 'ab')
+
+    def path(self, *parts):
+        return os.path.join(self.sdir, *parts)
+
+    def log(self, msg):
+        sys.stderr.write('%s %s\n' % (iso(now()), msg))
+        sys.stderr.flush()
+
+    # ── context ────────────────────────────────────────────────────────────
+    def write_context(self):
+        try:
+            ctx = {
+                'session_started': iso(self.started),
+                'cli_pid': self.cli,
+                'cli_version': self.a.cli_version,
+                'bash_version': self.a.bash_version,
+                'mode': self.a.mode,
+                'run_dir': self.a.run_dir,
+                'interface': self.a.iface,
+                'bash_t0_epoch': self.a.t0,
+                'euid': os.geteuid(),
+                'platform': platform.platform(),
+                'uname': ' '.join(platform.uname()),
+                'recorder_python': sys.version.split()[0] + ' ' + sys.executable,
+                'path_env': os.environ.get('PATH', ''),
+            }
+            ctx['cli_argv'] = redact(run(['ps', '-ww', '-o', 'command=', '-p', str(self.cli)]).strip())
+            chain, pid = [], self.cli
+            for _ in range(8):
+                out = run(['ps', '-ww', '-o', 'ppid=,tty=,command=', '-p', str(pid)]).strip()
+                if not out or out.startswith('['):
+                    break
+                bits = out.split(None, 2)
+                if len(bits) < 3:
+                    break
+                chain.append({'pid': pid, 'tty': bits[1], 'command': redact(bits[2])[:300]})
+                pid = int(bits[0])
+                if pid <= 1:
+                    break
+            ctx['ancestors'] = chain
+            joined = ' '.join(c['command'] for c in chain)
+            if 'LSSHelper' in joined:
+                ctx['route'] = 'gui-helper'
+            elif 'LSS Network Tools' in joined or 'LSSNetworkTools' in joined:
+                ctx['route'] = 'gui-terminal-pane (sudo)'
+            elif ' sudo ' in ' ' + joined + ' ' or joined.startswith('sudo'):
+                ctx['route'] = 'terminal (sudo)'
+            else:
+                ctx['route'] = 'other'
+            if self.is_mac:
+                ctx['os_version'] = run(['sw_vers']).strip()
+            else:
+                try:
+                    with open('/etc/os-release') as f:
+                        ctx['os_version'] = f.read().strip()
+                except OSError:
+                    ctx['os_version'] = ''
+            tools = {}
+            for name, args in (('nmap', ['--version']), ('jq', ['--version']), ('tcpdump', ['--version']),
+                               ('speedtest-cli', ['--version']), ('arp-scan', ['--version']),
+                               ('sshpass', ['-V']), ('python3', ['--version']), ('dig', ['-v']),
+                               ('iw', ['--version'])):
+                where = shutil.which(name)
+                if not where:
+                    tools[name] = {'path': None}
+                    continue
+                first = run([where] + args, timeout=10).strip().splitlines()
+                tools[name] = {'path': where, 'version': first[0][:200] if first else ''}
+            ctx['tools'] = tools
+            py = shutil.which('python3') or sys.executable
+            ctx['python_modules'] = run([py, '-c',
+                'import importlib\n'
+                'for m in ("scapy", "fpdf"):\n'
+                '    try:\n'
+                '        mod = importlib.import_module(m)\n'
+                '        print(m, getattr(mod, "__version__", "?"), getattr(mod, "__file__", ""))\n'
+                '    except Exception as e:\n'
+                '        print(m, "MISSING", type(e).__name__, e)\n'], timeout=30).strip().splitlines()
+            ctx['network_at_start'] = self.network_text(ping=False)
+            with open(self.path('context.json'), 'w') as f:
+                json.dump(ctx, f, indent=2)
+        except Exception as exc:
+            self.log('context failed: %r' % exc)
+
+    # ── network state ──────────────────────────────────────────────────────
+    def network_text(self, ping=True):
+        iface = self.a.iface
+        out = []
+        if self.is_mac:
+            if iface:
+                out.append('$ ifconfig %s\n%s' % (iface, run(['ifconfig', iface])))
+                out.append('$ route -n get -ifscope %s default\n%s' % (iface, run(['route', '-n', 'get', '-ifscope', iface, 'default'])))
+            out.append('$ route -n get default\n%s' % run(['route', '-n', 'get', 'default']))
+            dns = run(['scutil', '--dns']).splitlines()[:40]
+            out.append('$ scutil --dns | head -40\n%s\n' % '\n'.join(dns))
+            out.append('ARP entries: %d\n' % len(run(['arp', '-an']).splitlines()))
+        else:
+            if iface:
+                out.append('$ ip addr show dev %s\n%s' % (iface, run(['ip', 'addr', 'show', 'dev', iface])))
+            out.append('$ ip route\n%s' % run(['ip', 'route']))
+            try:
+                with open('/etc/resolv.conf') as f:
+                    out.append('$ cat /etc/resolv.conf\n%s' % f.read())
+            except OSError:
+                pass
+            out.append('Neighbour entries: %d\n' % len(run(['ip', 'neigh']).splitlines()))
+        if ping:
+            gw = self.gateway(out)
+            if gw:
+                cmd = ['ping', '-c', '1', '-t', '2', gw] if self.is_mac else ['ping', '-c', '1', '-W', '2', gw]
+                out.append('$ %s\n%s' % (' '.join(cmd), run(cmd, timeout=5)))
+        return '\n'.join(out)
+
+    @staticmethod
+    def gateway(chunks):
+        text = '\n'.join(chunks)
+        m = re.search(r'gateway:\s*([0-9.]+)', text) or re.search(r'default via ([0-9.]+)', text)
+        return m.group(1) if m else None
+
+    # ── tasks.jsonl (written by the CLI) ───────────────────────────────────
+    def read_tasks(self):
+        try:
+            with open(self.path('tasks.jsonl'), 'r') as f:
+                f.seek(self.tasks_off)
+                data = f.read()
+        except OSError:
+            return
+        if not data.endswith('\n'):
+            data = data[:data.rfind('\n') + 1]
+        self.tasks_off += len(data.encode('utf-8'))
+        for line in data.splitlines():
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if ev.get('event') == 'begin':
+                self.task_begin(ev)
+            elif ev.get('event') == 'end':
+                self.task_end(ev)
+
+    def task_begin(self, ev):
+        if self.current:
+            self.tasks[self.current]['end'] = ev.get('t')
+            self.tasks[self.current]['status'] = 'no end record'
+        tid = int(ev.get('task', 0))
+        key = '%d:%d' % (len(self.order) + 1, tid)
+        self.order.append(key)
+        self.tasks[key] = {'id': tid, 'title': ev.get('title', ''), 'begin': ev.get('t'),
+                           'end': None, 'status': None, 'rc': None, 'file': '',
+                           'console_begin': self.console_size, 'console_end': None,
+                           'snapshots': [], 'marks': set(), 'auto_snaps': 0,
+                           'n': len(self.order)}
+        self.current = key
+        self.idle_snapped = False
+        self.last_growth = now()
+        self.write_net(key, 'begin')
+
+    def task_end(self, ev):
+        key = self.current
+        tid = int(ev.get('task', 0))
+        if not key or self.tasks[key]['id'] != tid:
+            return
+        t = self.tasks[key]
+        t['end'] = ev.get('t')
+        t['status'] = ev.get('status')
+        t['rc'] = ev.get('rc')
+        t['file'] = ev.get('file', '')
+        t['console_end'] = self.console_size
+        self.current = None
+        self.write_net(key, 'end')
+
+    def write_net(self, key, phase):
+        t = self.tasks[key]
+        name = 'task-%02d-%d-%s.txt' % (t['id'], t['n'], phase)
+        try:
+            with open(self.path('net', name), 'w') as f:
+                f.write('%s  task %d %s (%s)\n\n' % (iso(now()), t['id'], phase, t['title']))
+                f.write(self.network_text(ping=False))
+        except Exception as exc:
+            self.log('net snapshot failed: %r' % exc)
+
+    # ── console mirror ─────────────────────────────────────────────────────
+    def mirror_console(self):
+        src = self.a.console
+        if not src:
+            return
+        try:
+            size = os.path.getsize(src)
+        except OSError:
+            return
+        if size < self.console_off:      # truncated by a mid-session save
+            self.console_off = 0
+        if size == self.console_off:
+            return
+        try:
+            with open(src, 'rb') as f:
+                f.seek(self.console_off)
+                data = f.read(size - self.console_off)
+        except OSError:
+            return
+        self.console_off += len(data)
+        self.console.write(data)
+        self.console.flush()
+        self.console_size += len(data)
+        self.last_growth = now()
+        self.idle_snapped = False
+
+    # ── process sampling ───────────────────────────────────────────────────
+    def ps(self):
+        if self.is_mac:
+            cmd = ['ps', '-axww', '-o', 'pid=,ppid=,pgid=,stat=,etime=,pcpu=,rss=,command=']
+        else:
+            cmd = ['ps', '-eww', '-o', 'pid=,ppid=,pgid=,stat=,etime=,pcpu=,rss=,args=']
+        rows = []
+        for line in run(cmd, timeout=10).splitlines():
+            bits = line.split(None, 7)
+            if len(bits) < 8 or not bits[0].isdigit():
+                continue
+            try:
+                rows.append({'pid': int(bits[0]), 'ppid': int(bits[1]), 'pgid': int(bits[2]),
+                             'stat': bits[3], 'etime': parse_etime(bits[4]),
+                             'cpu': float(bits[5]), 'rss': int(bits[6]), 'cmd': redact(bits[7])})
+            except ValueError:
+                continue
+        return rows
+
+    def tree(self, rows):
+        by_pid = {r['pid']: r for r in rows}
+        cli = by_pid.get(self.cli)
+        if cli and self.cli_pgid is None:
+            self.cli_pgid = cli['pgid']
+        children = {}
+        for r in rows:
+            children.setdefault(r['ppid'], []).append(r)
+        out, stack, seen = [], [(self.cli, 0)], set()
+        while stack:
+            pid, depth = stack.pop()
+            if pid in seen or pid not in by_pid:
+                continue
+            seen.add(pid)
+            r = dict(by_pid[pid])
+            r['depth'] = depth
+            out.append(r)
+            for c in sorted(children.get(pid, []), key=lambda x: -x['pid']):
+                stack.append((c['pid'], depth + 1))
+        # Orphans that left the tree but still belong to the CLI's process group.
+        mine = os.getpid()
+        if self.cli_pgid and self.cli_pgid > 1:
+            for r in rows:
+                if (r['pgid'] == self.cli_pgid and r['ppid'] == 1 and r['pid'] not in seen
+                        and r['pid'] != mine):
+                    o = dict(r)
+                    o['depth'] = 0
+                    o['orphan'] = True
+                    out.append(o)
+        return out
+
+    def sample(self):
+        t = now()
+        rows = self.ps()
+        procs = self.tree(rows)
+        self.last_procs = procs
+        self.last_sample = t
+        task = self.tasks[self.current]['id'] if self.current else None
+        if (task is not None and not self.shutting_down
+                and any(p['pid'] == self.cli and not p['stat'].startswith('Z') for p in procs)):
+            self.task_procs = procs
+            self.task_procs_t = t
+        helpers = set()
+        for p in procs:
+            if self.session_helper(p['cmd']):
+                helpers.add(p['pid'])
+                if p['ppid'] != self.cli:
+                    helpers.add(p['ppid'])   # the process-substitution subshell around tee
+        self.helper_pids |= helpers
+        rec = {'t': round(t, 1), 'task': task,
+               'procs': [[p['pid'], p['ppid'], p['stat'], p['etime'], p['cpu'], p['rss'], p['cmd'][:500]]
+                         for p in procs]}
+        self.samples.write(json.dumps(rec) + '\n')
+        self.samples.flush()
+        alive = set()
+        for p in procs:
+            if p['pid'] == self.cli:
+                continue
+            alive.add(p['pid'])
+            s = self.seen.get(p['pid'])
+            if s is None or s['cmd'] != p['cmd'][:500]:
+                if s is not None:
+                    self.retire(p['pid'], t)
+                self.seen[p['pid']] = {'pid': p['pid'], 'ppid': p['ppid'], 'cmd': p['cmd'][:500],
+                                       'start': t - p['etime'], 'last': t, 'samples': 1,
+                                       'max_cpu': p['cpu'], 'task': task, 'stat': p['stat'],
+                                       'helper': p['pid'] in helpers}
+            else:
+                s['last'] = t
+                s['samples'] += 1
+                s['max_cpu'] = max(s['max_cpu'], p['cpu'])
+                s['stat'] = p['stat']
+                s['helper'] = s.get('helper') or p['pid'] in helpers
+        for pid in [pid for pid in self.seen if pid not in alive]:
+            self.retire(pid, t)
+        return procs
+
+    def retire(self, pid, t, alive_at_end=False):
+        s = self.seen.pop(pid, None)
+        if not s:
+            return
+        duration = s['last'] - s['start']
+        if duration < 2 and s['samples'] < 2 and not alive_at_end:
+            return
+        rec = {'pid': s['pid'], 'ppid': s['ppid'], 'task': s['task'], 'cmd': s['cmd'],
+               'start': round(s['start'], 1), 'last_seen': round(s['last'], 1),
+               'duration': round(duration, 1), 'max_cpu': s['max_cpu'],
+               'session_helper': bool(s.get('helper')),
+               'ended': 'still running when recording stopped' if alive_at_end else 'exited'}
+        self.commands.write(json.dumps(rec) + '\n')
+        self.commands.flush()
+
+    def cli_alive(self):
+        try:
+            os.kill(self.cli, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        for p in self.last_procs:
+            if p['pid'] == self.cli and p['stat'].startswith('Z'):
+                return False
+        return True
+
+    # ── stall detection ────────────────────────────────────────────────────
+    def check_stalls(self):
+        if not self.current:
+            return
+        t = self.tasks[self.current]
+        elapsed = now() - (t['begin'] or now())
+        budget = BUDGETS.get(t['id'], 300)
+        for mult in (1, 2, 4, 8, 16):
+            if elapsed >= budget * mult and mult not in t['marks']:
+                t['marks'].add(mult)
+                self.snapshot('over-budget-%dx' % mult, auto=True)
+                break
+        if (now() - self.last_growth >= IDLE_SNAPSHOT_AFTER and not self.idle_snapped):
+            self.idle_snapped = True
+            self.snapshot('no-output-%ds' % IDLE_SNAPSHOT_AFTER, auto=True)
+
+    def check_requests(self):
+        rdir = os.path.join(self.ddir, 'requests')
+        try:
+            names = os.listdir(rdir)
+        except OSError:
+            return
+        for name in sorted(names):
+            if not REQUEST_RE.match(name):
+                continue
+            full = os.path.join(rdir, name)
+            try:
+                st = os.lstat(full)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            reason = 'user-pressed-looks-stuck' if name.startswith('stuck') else 'cancelled'
+            if reason == 'cancelled':
+                self.shutting_down = True
+            self.snapshot(reason, auto=False, force=True)
+            try:
+                os.unlink(full)
+            except OSError:
+                pass
+
+    # ── snapshots ──────────────────────────────────────────────────────────
+    def snapshot(self, reason, auto=True, force=False):
+        task = self.tasks.get(self.current) if self.current else None
+        if not force:
+            if self.snap_count >= MAX_SNAPSHOTS:
+                return
+            if task and auto and task['auto_snaps'] >= MAX_AUTO_SNAPSHOTS_PER_TASK:
+                return
+        self.snap_count += 1
+        if task and auto:
+            task['auto_snaps'] += 1
+        tid = task['id'] if task else 0
+        name = '%03d-task-%02d-%s.txt' % (self.snap_count, tid, re.sub(r'[^a-z0-9-]', '', reason))
+        try:
+            procs = self.tree(self.ps())
+            lines = []
+            w = lines.append
+            w('Snapshot %d  %s  reason: %s' % (self.snap_count, iso(now()), reason))
+            if task:
+                el = now() - (task['begin'] or now())
+                w('Task %d %s, running for %s (expected at most %s)' % (
+                    task['id'], task['title'], hms(el), hms(BUDGETS.get(task['id'], 300))))
+            else:
+                w('No task was running.')
+            w('Console last grew %s ago.' % hms(now() - self.last_growth))
+            w('')
+            w('== Process tree (pid ppid stat elapsed cpu%% rss-kB command) ==')
+            for p in procs:
+                w('%s%d %d %s %s %.1f %d %s%s' % ('  ' * p.get('depth', 0), p['pid'], p['ppid'], p['stat'],
+                                              hms(p['etime']), p['cpu'], p['rss'], p['cmd'][:400],
+                                              '   [orphan, same process group]' if p.get('orphan') else ''))
+            w('')
+            files_to_tail = []
+            for p in [p for p in procs if p['pid'] != self.cli][:15]:
+                w('== Open files and sockets of %d: %s ==' % (p['pid'], p['cmd'][:120]))
+                out = run(['lsof', '-nP', '-p', str(p['pid'])], timeout=10)
+                kept = 0
+                for line in out.splitlines():
+                    cols = line.split()
+                    if len(cols) >= 4 and cols[3] in ('txt', 'mem', 'cwd', 'rtd', 'DEL'):
+                        continue
+                    w('  ' + line)
+                    kept += 1
+                    if len(cols) >= 9 and cols[4] == 'REG' and re.match(r'^\d+[wu]$', cols[3]):
+                        files_to_tail.append(cols[-1])
+                    if kept >= 60:
+                        w('  …')
+                        break
+                if not self.is_mac:
+                    for extra in ('wchan', 'stack'):
+                        try:
+                            with open('/proc/%d/%s' % (p['pid'], extra)) as f:
+                                w('  /proc/%d/%s: %s' % (p['pid'], extra, f.read().strip()[:800]))
+                        except OSError:
+                            pass
+                w('')
+            spinning = [p for p in procs if p['cpu'] >= 50 and p['pid'] != self.cli
+                        and not p['cmd'].startswith(('ps ', 'lsof '))][:2]
+            for p in spinning:
+                if self.is_mac:
+                    w('== %d uses %.0f%% CPU: 1 s stack sample ==' % (p['pid'], p['cpu']))
+                    out = run(['sample', str(p['pid']), '1'], timeout=15).splitlines()
+                    lines.extend('  ' + x for x in out[:120])
+                    w('')
+            seen_files = set()
+            for path in files_to_tail:
+                if (path in seen_files or len(seen_files) >= 6 or path.startswith('/dev/')
+                        or path.startswith(self.sdir) or '.debug-session-' in path):
+                    continue
+                seen_files.add(path)
+                raw = tail_bytes(path, 4096)
+                try:
+                    size = os.path.getsize(path)
+                except OSError:
+                    size = -1
+                w('== File being written: %s (%d bytes) ==' % (path, size))
+                if '\x00' in raw:
+                    w('  (binary)')
+                else:
+                    lines.extend('  ' + x for x in raw.splitlines()[-25:])
+                w('')
+            w('== Script trace, last 80 lines (seconds task function:line command) ==')
+            lines.extend(tail_lines(self.path('trace.log'), 80))
+            w('')
+            w('== Console, last 50 lines ==')
+            self.mirror_console()
+            lines.extend(tail_lines(self.path('console.log'), 50))
+            w('')
+            w('== Network ==')
+            w(self.network_text(ping=True))
+            with open(self.path('snapshots', name), 'w') as f:
+                f.write(redact('\n'.join(lines)) + '\n')
+            if task:
+                task['snapshots'].append((name, reason))
+            else:
+                self.loose_snapshots.append((name, reason))
+        except Exception as exc:
+            self.log('snapshot failed: %r' % exc)
+
+
+    # ── trace size ─────────────────────────────────────────────────────────
+    def check_trace(self):
+        if now() - self.last_trace_check < 30:
+            return
+        self.last_trace_check = now()
+        tpath = self.path('trace.log')
+        try:
+            if os.path.getsize(tpath) < TRACE_ROTATE_BYTES:
+                return
+            self.trace_parts += 1
+            part = self.path('trace-part-%d.log.gz' % self.trace_parts)
+            with open(tpath, 'rb') as src, gzip.open(part, 'wb', compresslevel=3) as dst:
+                shutil.copyfileobj(src, dst)
+            os.truncate(tpath, 0)
+        except Exception as exc:
+            self.log('trace rotation failed: %r' % exc)
+
+    # ── main loop ──────────────────────────────────────────────────────────
+    def loop(self):
+        threading.Thread(target=self.write_context, daemon=True).start()
+        stop_file = self.path('STOP')
+        while True:
+            self.read_tasks()
+            self.mirror_console()
+            self.check_requests()
+            if now() - self.last_sample >= SAMPLE_EVERY:
+                self.sample()
+                self.check_stalls()
+                self.check_trace()
+            if self.stop_reason:
+                break
+            if os.path.exists(stop_file):
+                self.stop_reason = 'the CLI finished this run (normal end)'
+                break
+            if not self.cli_alive():
+                self.stop_reason = 'the CLI process ended without a normal end (exit, cancel or kill)'
+                break
+            if now() - self.started > MAX_LIFETIME:
+                self.stop_reason = 'recorder lifetime limit reached'
+                break
+            time.sleep(TICK)
+        self.finish()
+
+    def finish(self):
+        self.read_tasks()
+        self.mirror_console()
+        self.check_requests()
+        procs = self.sample()
+        if self.current:
+            # The CLI stopped in the middle of a task: whatever it started may
+            # still be running (orphans) — capture it before it is gone.
+            self.snapshot('cli-ended-during-task', auto=False, force=True)
+        for pid in list(self.seen):
+            self.retire(pid, now(), alive_at_end=True)
+        self.samples.close()
+        self.commands.close()
+        self.console.close()
+        try:
+            self.write_summary()
+        except Exception as exc:
+            self.log('summary failed: %r' % exc)
+        for name in ('trace.log', 'samples.jsonl'):
+            p = self.path(name)
+            try:
+                if os.path.getsize(p) > COMPRESS_OVER_BYTES:
+                    with open(p, 'rb') as src, gzip.open(p + '.gz', 'wb', compresslevel=6) as dst:
+                        shutil.copyfileobj(src, dst)
+                    os.unlink(p)
+            except OSError:
+                pass
+        try:
+            os.unlink(self.path('STOP'))
+        except OSError:
+            pass
+        with open(self.path('recorder.done'), 'w') as f:
+            f.write('%s %s\n' % (iso(now()), self.stop_reason))
+
+    # ── summary ────────────────────────────────────────────────────────────
+    def load_commands(self):
+        out = []
+        try:
+            with open(self.path('commands.jsonl')) as f:
+                for line in f:
+                    try:
+                        out.append(json.loads(line))
+                    except ValueError:
+                        pass
+        except OSError:
+            pass
+        return out
+
+    def load_feedback(self):
+        out = []
+        sources = [(os.path.join(self.ddir, 'feedback'), 'app')]
+        for d, origin in sources:
+            try:
+                names = sorted(os.listdir(d))
+            except OSError:
+                continue
+            for name in names:
+                full = os.path.join(d, name)
+                try:
+                    st = os.lstat(full)
+                    if not stat.S_ISREG(st.st_mode) or st.st_size > 65536:
+                        continue
+                    with open(full) as f:
+                        rec = json.load(f)
+                    if isinstance(rec, dict):
+                        rec['_origin'] = origin
+                        out.append(rec)
+                except (OSError, ValueError):
+                    continue
+        try:
+            with open(os.path.join(self.sdir, 'verdicts.jsonl')) as f:
+                for line in f:
+                    try:
+                        rec = json.loads(line)
+                        rec['_origin'] = 'terminal'
+                        out.append(rec)
+                    except ValueError:
+                        pass
+        except OSError:
+            pass
+        return out
+
+    def console_slice(self, t, count=15):
+        try:
+            with open(self.path('console.log'), 'rb') as f:
+                f.seek(t['console_begin'])
+                end = t['console_end'] if t['console_end'] is not None else self.console_size
+                data = f.read(max(0, end - t['console_begin'])).decode('utf-8', 'replace')
+        except OSError:
+            return []
+        data = re.sub(r'\x1b\[[0-9;?]*[A-Za-z]', '', data)
+        lines = [l for l in data.splitlines() if l.strip() and '@@LSS' not in l]
+        return lines[-count:]
+
+    def trace_for_task(self, tid, count=30):
+        lines = tail_lines(self.path('trace.log'), 4000, limit=2 * 1024 * 1024)
+        mine = [l for l in lines if len(l.split(' ', 3)) > 2 and l.split(' ', 3)[1] == str(tid)]
+        return mine[-count:]
+
+    def session_helper(self, cmd):
+        # Started once per program session, not by a task.
+        return (cmd.startswith('tee -a ') and '.debug-session-' in cmd) or cmd.startswith('caffeinate ')
+
+    def write_summary(self):
+        cmds = self.load_commands()
+        feedback = self.load_feedback()
+        ctx = {}
+        try:
+            with open(self.path('context.json')) as f:
+                ctx = json.load(f)
+        except (OSError, ValueError):
+            pass
+        L = []
+        w = L.append
+        w('# Diagnostics summary')
+        w('')
+        w('- Run: `%s`' % self.a.run_dir)
+        w('- Session: `%s`, %s → %s' % (os.path.basename(self.sdir), iso(self.started), iso(now())))
+        w('- Ended because: %s' % self.stop_reason)
+        w('- CLI %s, bash %s, mode %s, route %s, interface %s' % (
+            self.a.cli_version, self.a.bash_version, self.a.mode, ctx.get('route', '?'), self.a.iface or '?'))
+        mods = ctx.get('python_modules') or []
+        if mods:
+            w('- Python modules: %s' % '; '.join(mods))
+        missing = [k for k, v in (ctx.get('tools') or {}).items() if not v.get('path')]
+        if missing:
+            w('- Tools not found on PATH: %s' % ', '.join(missing))
+        w('')
+        w('## Tasks')
+        w('')
+        w('| # | Task | Duration | Expected | Result | Exit | Verdict | Snapshots |')
+        w('|---|---|---|---|---|---|---|---|')
+        for key in self.order:
+            t = self.tasks[key]
+            dur = (t['end'] or now()) - (t['begin'] or now())
+            res = t['status'] or ('**did not finish**' if t['end'] is None else '?')
+            verdicts = [v for v in feedback if str(v.get('task')) == str(t['id'])]
+            vtxt = ', '.join('%s%s' % (v.get('verdict', '?'), ' ("%s")' % v.get('note') if v.get('note') else '')
+                             for v in verdicts) or '-'
+            w('| %d | %d %s | %s | %s | %s | %s | %s | %d |' % (
+                t['n'], t['id'], t['title'], hms(dur), hms(BUDGETS.get(t['id'], 300)), res,
+                t['rc'] if t['rc'] is not None else '-', vtxt.replace('|', '/'), len(t['snapshots'])))
+        if not self.order:
+            w('| - | no task ran in this session | | | | | | |')
+        w('')
+        for key in self.order:
+            t = self.tasks[key]
+            w('## Task %d — %s (#%d)' % (t['id'], t['title'], t['n']))
+            w('')
+            dur = (t['end'] or now()) - (t['begin'] or now())
+            w('- Started %s, %s %s, took %s (expected at most %s)' % (
+                iso(t['begin']), 'ended' if t['end'] else 'still running at', iso(t['end'] or now()),
+                hms(dur), hms(BUDGETS.get(t['id'], 300))))
+            if t['file']:
+                w('- Result file: `%s`, status `%s`, exit %s' % (os.path.basename(t['file']), t['status'], t['rc']))
+            elif t['end']:
+                w('- No result file was written (status `%s`, exit %s)' % (t['status'], t['rc']))
+            mine = [c for c in cmds if c.get('task') == t['id'] and t['begin'] and c.get('start', 0) >= t['begin'] - 2
+                    and (t['end'] is None or c.get('start', 0) <= t['end'] + 2)
+                    and not c.get('session_helper') and not self.session_helper(c.get('cmd', ''))]
+            mine.sort(key=lambda c: -c.get('duration', 0))
+            if mine:
+                w('- Longest commands:')
+                for c in mine[:6]:
+                    w('  - %s, CPU max %.0f%%, %s: `%s`' % (hms(c['duration']), c.get('max_cpu', 0),
+                                                         c.get('ended'), c['cmd'][:240]))
+            if t['end']:
+                leaked = [c for c in mine if c.get('last_seen', 0) > t['end'] + 3]
+                if leaked:
+                    w('- Still running after the task ended:')
+                    for c in leaked[:5]:
+                        w('  - `%s` (until %s)' % (c['cmd'][:200], iso(c.get('last_seen'))))
+            if t['end'] is None:
+                w('- **This task did not finish.** At the last process sample while it ran (%s) the CLI was running:'
+                  % iso(self.task_procs_t))
+                for p in self.task_procs:
+                    if (p['pid'] != self.cli and p['pid'] not in self.helper_pids
+                            and not p['stat'].startswith('Z') and not p['cmd'].startswith('(')):
+                        w('  - %s for %s, CPU %.0f%%: `%s`' % (p['stat'], hms(p['etime']), p['cpu'], p['cmd'][:240]))
+                w('- Last script lines of this task:')
+                w('')
+                w('```')
+                L.extend(self.trace_for_task(t['id']))
+                w('```')
+            if t['snapshots']:
+                w('- Snapshots: ' + ', '.join('`snapshots/%s` (%s)' % s for s in t['snapshots']))
+            con = self.console_slice(t)
+            if con:
+                w('- Last output:')
+                w('')
+                w('```')
+                L.extend(con)
+                w('```')
+            w('')
+        if self.loose_snapshots:
+            w('## Snapshots outside a task')
+            w('')
+            for s in self.loose_snapshots:
+                w('- `snapshots/%s` (%s)' % s)
+            w('')
+        if feedback:
+            w('## Verdicts')
+            w('')
+            for v in feedback:
+                w('- Task %s: %s%s (%s, %s)' % (v.get('task'), v.get('verdict'),
+                                               ' — "%s"' % v.get('note') if v.get('note') else '',
+                                               v.get('_origin'), v.get('at', '')))
+            w('')
+        w('## Files in this session')
+        w('')
+        w('context.json, tasks.jsonl, trace.log(.gz), samples.jsonl(.gz), commands.jsonl, console.log, net/, snapshots/, recorder.log')
+        with open(self.path('summary.md'), 'w') as f:
+            f.write(redact('\n'.join(L)) + '\n')
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--cli-pid', type=int, required=True)
+    ap.add_argument('--session-dir', required=True)
+    ap.add_argument('--diag-dir', required=True)
+    ap.add_argument('--console', default='')
+    ap.add_argument('--iface', default='')
+    ap.add_argument('--os', default='')
+    ap.add_argument('--cli-version', default='')
+    ap.add_argument('--bash-version', default='')
+    ap.add_argument('--t0', type=float, default=0)
+    ap.add_argument('--mode', default='')
+    ap.add_argument('--run-dir', default='')
+    ap.add_argument('--self-path', default='')
+    a = ap.parse_args()
+    # Detach: nothing the CLI holds open (the GUI's output pipe, the progress
+    # channel, the trace) stays open here, and the helper's process-group kill
+    # or a terminal Ctrl-C does not reach us.
+    os.closerange(3, 1024)
+    try:
+        os.setsid()
+    except OSError:
+        pass
+    os.umask(0o022)
+    for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGPIPE):
+        signal.signal(sig, signal.SIG_IGN)
+    if a.self_path and os.path.basename(a.self_path).startswith('lss-recorder-'):
+        try:
+            os.unlink(a.self_path)
+        except OSError:
+            pass
+    rec = Recorder(a)
+
+    def on_term(_sig, _frm):
+        rec.stop_reason = 'the recorder was asked to stop (SIGTERM)'
+    signal.signal(signal.SIGTERM, on_term)
+    rec.loop()
+
+
+if __name__ == '__main__':
+    main()
+LSSRECORDER
+}
+
+diag_write_readme() {
+  cat > "$1" <<'LSSREADME'
+Diagnostics for this run, written by lss-network-tools while the tasks ran.
+
+sessions/<date-time-pid>/   one folder per program session that ran tasks here
+  summary.md                start here: every task, how long it took, what it
+                            ran, what was still running if it did not finish,
+                            and the "did it work?" answers
+  context.json              versions, tool paths, interface, how it was run
+  tasks.jsonl               task begin/end with result status and exit code
+  trace.log(.gz)            the script's own trace: seconds task function:line command
+  samples.jsonl(.gz)        the process tree every 2 seconds
+  commands.jsonl            every command that ran 2 seconds or longer
+  console.log               everything the program printed
+  net/                      interface, route and DNS at each task's start and end
+  snapshots/                detailed captures taken while a task ran past its
+                            expected time, printed nothing for 2 minutes, was
+                            cancelled, or when "Looks stuck" was pressed
+feedback/                   "did it work?" answers from the macOS app
+requests/                   snapshot requests (empty unless one is pending)
+
+Set LSS_DIAGNOSTICS=0 in the environment to run without recording.
+LSSREADME
+}
+
+# Start a recording session for RUN_OUTPUT_DIR unless one is already active
+# for it. Returns 1 (and records nothing) when there is no run directory,
+# recording is off, or anything needed is unavailable — never fatal.
+diag_session_ensure() {
+  local run_dir="${RUN_OUTPUT_DIR:-}" stamp py mode
+  [[ "${LSS_DIAGNOSTICS:-1}" == "0" ]] && return 1
+  [[ -n "$run_dir" && -d "$run_dir" ]] || return 1
+  if [[ -n "$_LSS_DIAG_DIR" && "$_LSS_DIAG_RUN_DIR" == "$run_dir" && -d "$_LSS_DIAG_DIR" ]]; then
+    return 0
+  fi
+  diag_session_stop
+  command -v python3 >/dev/null 2>&1 || return 1
+
+  stamp="$(date '+%Y%m%d-%H%M%S')-$$"
+  _LSS_DIAG_ROOT="$run_dir/diagnostics"
+  _LSS_DIAG_DIR="$_LSS_DIAG_ROOT/sessions/$stamp"
+  if ! mkdir -p "$_LSS_DIAG_DIR/snapshots" "$_LSS_DIAG_DIR/net" \
+        "$_LSS_DIAG_ROOT/requests" "$_LSS_DIAG_ROOT/feedback" 2>/dev/null; then
+    _LSS_DIAG_DIR=""
+    return 1
+  fi
+  chmod 0755 "$_LSS_DIAG_ROOT" "$_LSS_DIAG_ROOT/sessions" "$_LSS_DIAG_DIR" \
+    "$_LSS_DIAG_DIR/snapshots" "$_LSS_DIAG_DIR/net" 2>/dev/null || true
+  chmod 1777 "$_LSS_DIAG_ROOT/requests" "$_LSS_DIAG_ROOT/feedback" 2>/dev/null || true
+  [[ -f "$_LSS_DIAG_ROOT/README.txt" ]] || diag_write_readme "$_LSS_DIAG_ROOT/README.txt" 2>/dev/null || true
+  : > "$_LSS_DIAG_DIR/tasks.jsonl" 2>/dev/null || true
+  : > "$_LSS_DIAG_DIR/trace.log" 2>/dev/null || true
+  if ! { exec 7>>"$_LSS_DIAG_DIR/trace.log"; } 2>/dev/null; then
+    _LSS_DIAG_DIR=""
+    return 1
+  fi
+  _LSS_DIAG_RUN_DIR="$run_dir"
+
+  py="$(mktemp /tmp/lss-recorder-XXXXXX 2>/dev/null || true)"
+  if [[ -z "$py" ]] || ! diag_write_recorder "$py" 2>/dev/null; then
+    rm -f "$py" 2>/dev/null || true
+    # No recorder: the trace and tasks.jsonl are still written.
+    return 0
+  fi
+  mode="interactive"
+  [[ "${_LSS_NONINTERACTIVE:-}" == "1" ]] && mode="noninteractive"
+  # Double fork: the recorder is not a child of this shell (a `wait` can
+  # never block on it) and holds none of its descriptors.
+  _LSS_DIAG_PID="$( (python3 "$py" --cli-pid "$$" --session-dir "$_LSS_DIAG_DIR" \
+      --diag-dir "$_LSS_DIAG_ROOT" --console "${SESSION_DEBUG_LOG:-}" \
+      --iface "${SELECTED_INTERFACE:-}" --os "${OS:-}" --cli-version "$APP_VERSION" \
+      --bash-version "$BASH_VERSION" --t0 "$(( $(date +%s) - SECONDS ))" --mode "$mode" \
+      --run-dir "$run_dir" --self-path "$py" \
+      </dev/null >/dev/null 2>>"$_LSS_DIAG_DIR/recorder.log" 7>&- 8>&- 9>&- &
+    echo "$!") 2>/dev/null || true)"
+  return 0
+}
+
+# End the active session: the recorder writes summary.md and exits.
+diag_session_stop() {
+  [[ -n "$_LSS_DIAG_DIR" ]] || return 0
+  { exec 7>&-; } 2>/dev/null || true
+  : > "$_LSS_DIAG_DIR/STOP" 2>/dev/null || true
+  _LSS_DIAG_LAST_SESSION="$_LSS_DIAG_DIR"
+  _LSS_DIAG_DIR=""
+  _LSS_DIAG_RUN_DIR=""
+  _LSS_DIAG_PID=""
+  _LSS_DIAG_TASK="-"
+}
+
+diag_task_begin() {
+  local id="$1"
+  diag_session_ensure || return 1
+  _LSS_DIAG_TASK="$id"
+  if task_supports_multiple_entries "$id"; then
+    _LSS_DIAG_BEFORE="$(task_json_files "$id" 2>/dev/null || true)"
+  else
+    _LSS_DIAG_BEFORE="$(ni_file_signature "$(task_output_path "$id" 2>/dev/null || true)")"
+  fi
+  printf '{"event":"begin","task":%s,"title":"%s","t":%s,"s":%s,"interface":"%s"}\n' \
+    "$id" "$(json_escape "$(task_title "$id")")" "$(date +%s)" "$SECONDS" \
+    "$(json_escape "${SELECTED_INTERFACE:-}")" >> "$_LSS_DIAG_DIR/tasks.jsonl" 2>/dev/null || true
+  return 0
+}
+
+diag_task_end() {
+  local id="$1" rc="$2" file="" status="no_output" after path
+  [[ -n "$_LSS_DIAG_DIR" ]] || return 0
+  if task_supports_multiple_entries "$id"; then
+    after="$(task_json_files "$id" 2>/dev/null || true)"
+    file="$(ni_new_lines "$_LSS_DIAG_BEFORE" "$after" | tail -n 1)"
+  else
+    path="$(task_output_path "$id" 2>/dev/null || true)"
+    after="$(ni_file_signature "$path")"
+    if [[ -n "$after" && "$after" != "$_LSS_DIAG_BEFORE" ]]; then
+      file="$path"
+    fi
+  fi
+  if [[ -n "$file" && -f "$file" ]]; then
+    status="$(jq -r '.status // "unknown"' "$file" 2>/dev/null || true)"
+    [[ -z "$status" || "$status" == "null" ]] && status="unknown"
+  fi
+  printf '{"event":"end","task":%s,"t":%s,"s":%s,"rc":%s,"status":"%s","file":"%s"}\n' \
+    "$id" "$(date +%s)" "$SECONDS" "${rc:-0}" "$(json_escape "$status")" \
+    "$(json_escape "$file")" >> "$_LSS_DIAG_DIR/tasks.jsonl" 2>/dev/null || true
+  _LSS_DIAG_TASK="-"
+  if [[ "${_LSS_NONINTERACTIVE:-}" != "1" && -t 0 ]]; then
+    _LSS_DIAG_PENDING="${_LSS_DIAG_PENDING:+$_LSS_DIAG_PENDING }$id"
+  fi
+}
+
+# INT/TERM during a task (Ctrl-C, or Cancel in the app): ask the recorder for a
+# snapshot of what was running and give it up to 3 s (the helper's SIGKILL
+# follows its SIGTERM after 5 s).
+diag_note_interrupt() {
+  local req i
+  [[ -n "$_LSS_DIAG_DIR" && "$_LSS_DIAG_TASK" != "-" ]] || return 0
+  req="$_LSS_DIAG_ROOT/requests/cancel-$(date +%s)-$_LSS_DIAG_TASK"
+  : > "$req" 2>/dev/null || return 0
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    [[ -e "$req" ]] || break
+    sleep 0.2
+  done
+}
+
+# Interactive: "did it work as intended?" for every task that finished since
+# the last time this was asked. Enter = yes, n = no (then an optional note),
+# any other text = no, with that text as the note.
+diag_ask_pending_verdicts() {
+  local cyan='\033[0;36m'
+  local bold='\033[1m'
+  local reset='\033[0m'
+  local id title answer note verdict file
+  [[ -n "$_LSS_DIAG_PENDING" ]] || return 0
+  if [[ ! -t 0 ]]; then
+    _LSS_DIAG_PENDING=""
+    return 0
+  fi
+  file=""
+  if [[ -n "$_LSS_DIAG_DIR" ]]; then
+    file="$_LSS_DIAG_DIR/verdicts.jsonl"
+  elif [[ -n "$_LSS_DIAG_LAST_SESSION" && -d "$_LSS_DIAG_LAST_SESSION" ]]; then
+    file="$_LSS_DIAG_LAST_SESSION/verdicts.jsonl"
+  fi
+  echo
+  for id in $_LSS_DIAG_PENDING; do
+    title="$(task_title "$id")"
+    printf "  ${bold}Did Task %s (%s) work as intended?${reset}\n" "$id" "$title"
+    read -r -p "  Enter = yes, n = no, or type what went wrong: " answer || answer=""
+    note=""
+    case "$answer" in
+      ""|y|Y|yes|YES|Yes) verdict="worked" ;;
+      n|N|no|NO|No)
+        verdict="did_not_work"
+        read -r -p "  What went wrong? (optional): " note || note=""
+        ;;
+      *)
+        verdict="did_not_work"
+        note="$answer"
+        ;;
+    esac
+    if [[ -n "$file" ]]; then
+      printf '{"task":%s,"verdict":"%s","note":"%s","at":"%s"}\n' "$id" "$verdict" \
+        "$(json_escape "$note")" "$(date '+%Y-%m-%d %H:%M:%S')" >> "$file" 2>/dev/null || true
+    fi
+    if [[ "$verdict" == "did_not_work" ]]; then
+      printf "  ${cyan}Noted. The recording for this task is in the run's diagnostics folder.${reset}\n"
+    fi
+    echo
+  done
+  _LSS_DIAG_PENDING=""
+}
+
 run_task_by_id() {
   # Remembered so a result the engine rewrote in this session is never
   # mistaken for a hand edit by task_result_edited.
   _LSS_TASKS_RUN_IN_SESSION="${_LSS_TASKS_RUN_IN_SESSION}|$(current_output_dir)/$1|"
+  local _diag_rc=0
+  # Recorded (see "Run diagnostics"): begin/end lines plus the script trace
+  # for the task's whole call tree (set -T carries the DEBUG trap into
+  # functions and subshells). Callers keep the `if run_task_by_id` form, so
+  # errexit stays inert inside the task exactly as before.
+  if diag_task_begin "$1"; then
+    set -T
+    # shellcheck disable=SC2064  # the variable holds the single-quoted trap body
+    trap "$_LSS_DIAG_TRAP" DEBUG
+    _run_task_dispatch "$1" && _diag_rc=0 || _diag_rc=$?
+    trap - DEBUG
+    set +T
+    diag_task_end "$1" "$_diag_rc"
+    return "$_diag_rc"
+  fi
+  _run_task_dispatch "$1"
+}
+
+_run_task_dispatch() {
   case "$1" in
     1) interface_info "$SELECTED_INTERFACE" ;;
     2) internet_speed_test ;;
@@ -14363,6 +15554,7 @@ PYEOF
               task_ids_str="$task_ids_str $_new_id"
             fi
           done
+          diag_ask_pending_verdicts
           break
         done
         ;;
@@ -14420,7 +15612,7 @@ run_task_with_results_output() {
     echo
     printf "  ${cyan}──────────────────────────────────────────────────${reset}\n"
     echo
-    [[ "$no_pause" != "--no-pause" ]] && read -r -p "  Press Enter to continue..." _
+    task_footer_pause "$no_pause"
     return 1
   fi
 
@@ -14431,7 +15623,19 @@ run_task_with_results_output() {
   echo
   printf "  ${cyan}──────────────────────────────────────────────────${reset}\n"
   echo
-  [[ "$no_pause" != "--no-pause" ]] && read -r -p "  Press Enter to continue..." _
+  task_footer_pause "$no_pause"
+}
+
+# End of a task shown with run_task_with_results_output: the "did it work?"
+# question doubles as the pause; without a pending question, the usual
+# "Press Enter". --no-pause callers ask after their whole batch.
+task_footer_pause() {
+  [[ "${1:-}" == "--no-pause" ]] && return 0
+  if [[ -n "$_LSS_DIAG_PENDING" ]]; then
+    diag_ask_pending_verdicts
+    return 0
+  fi
+  read -r -p "  Press Enter to continue..." _
 }
 
 run_all_tasks() {
@@ -14472,6 +15676,8 @@ main_menu() {
   read -r -a task_ids <<< "$(get_task_ids)"
 
   while true; do
+    # Any "did it work?" a path above did not ask yet (safety net).
+    diag_ask_pending_verdicts
     clear_screen_if_supported
     echo
     printf "  ${yellow}${bold}Selected Interface:${reset}  ${yellow}%s${reset}\n" "$SELECTED_INTERFACE"
@@ -14559,6 +15765,7 @@ PYEOF
         # Declining the stress-test confirmation returns 1; under set -e a
         # bare call here would exit the whole program.
         run_all_tasks || true
+        diag_ask_pending_verdicts
         echo
         printf "  ${cyan}──────────────────────────────────────────────────${reset}\n"
         echo
@@ -14601,6 +15808,7 @@ PYEOF
               run_task_with_results_output "$_id" "$_multi_title" "--no-pause" || true
               if [[ "${_GOTO_MAIN_MENU:-false}" == "true" ]]; then return 0; fi
             done
+            diag_ask_pending_verdicts
             show_multi_task_summary "$_multi_ids"
             [[ "${_GOTO_MAIN_MENU:-false}" == "true" ]] && return 0
           fi

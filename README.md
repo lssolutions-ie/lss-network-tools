@@ -384,6 +384,10 @@ The custom DNS assessment includes:
 - `version.bind` software hints when exposed
 - An explicit note that upstream forwarding destinations cannot be reliably inferred from client-side answers alone
 
+### Run diagnostics
+
+Every task records itself into `<run>/diagnostics/sessions/<date-time-pid>/` (v1.2.253+): `summary.md` first (each task's duration against its usual duration, its longest commands, what was still running if it never finished, the last script lines it executed, and the "did it work as intended?" answers), plus the process tree every 2 seconds, the script trace, console output, network state at each task's start and end, and detailed snapshots taken when a task runs past its usual time, prints nothing for 2 minutes, is cancelled, or when **Looks Stuck** is pressed in the macOS app. The interactive menu asks "did it work as intended?" after each task (Enter = yes); the macOS app asks on a card that never holds the run up, and **Export Diagnostics** zips the run with its recording onto the Desktop. Set `LSS_DIAGNOSTICS=0` to run without recording.
+
 ## Notes
 
 - Scans use `nmap`; runtime depends on network size and host responsiveness.

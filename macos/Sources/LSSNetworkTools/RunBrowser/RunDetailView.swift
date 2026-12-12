@@ -107,6 +107,7 @@ struct RunHeader: View {
                             Label("Reveal in Finder", systemImage: "folder")
                         }
                         .help("Reveal in Finder")
+                        ExportDiagnosticsButton(runDirectory: summary.directory)
                         Button(role: .destructive) {
                             browser.deleteProblem = nil
                             browser.runPendingDeletion = summary
